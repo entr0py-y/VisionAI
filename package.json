@@ -5,7 +5,11 @@
   "main": "api/server.js",
   "scripts": {
     "start": "node api/server.js",
-    "dev": "node api/server.js"
+    "dev": "node api/server.js",
+    "test": "node --test antigravity/antigravity.test.js mac-server/server.test.js",
+    "antigravity:check": "node antigravity/cli.js check",
+    "antigravity:login": "node antigravity/cli.js login",
+    "mac": "node mac-server/start.js"
   },
   "dependencies": {
     "@google/generative-ai": "^0.21.0",

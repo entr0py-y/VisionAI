@@ -9,6 +9,7 @@ const multer   = require('multer');
 const { safeInsert } = require('../lib/supabaseClient.cjs');
 const jsQR = require('jsqr');
 const { createCanvas, loadImage } = require('canvas');
+const { startAntigravity, antigravityProvider } = require('../antigravity/provider');
 
 const app    = express();
 const PORT   = process.env.PORT || 3000;
@@ -476,6 +477,10 @@ console.log(`[AI Startup] OpenAI Key: ${openaiKey ? `Found (${openaiKey.slice(0,
 function getActiveProviders() {
   const list = [];
 
+  // First choice while it is known to be answering; the others stay as fallback.
+  const antigravity = antigravityProvider();
+  if (antigravity) list.push(antigravity);
+
   // Check all available keys and match to their official endpoints
   const allKeys = [
     { key: groqKey, nameHint: 'Groq' },
@@ -516,7 +521,7 @@ function getActiveProviders() {
   }
 
   // Fallback if no prefix matched
-  if (list.length === 0) {
+  if (!list.some((p) => p !== antigravity)) {
     if (groqKey) {
       list.push({
         name: 'Groq-Generic',
@@ -540,6 +545,23 @@ function getActiveProviders() {
   }
 
   return list;
+}
+
+// Tries each provider in turn. Antigravity gets a short limit, so a fallback can still answer in time.
+async function completeWithFallback(providers, params) {
+  let lastError = new Error('No AI provider is configured');
+  for (const p of providers) {
+    try {
+      const options = p.name === 'Antigravity' ? { timeout: 4000 } : undefined;
+      const resp = await p.client.chat.completions.create({ ...params, model: p.model }, options);
+      if (resp.choices?.[0]?.message?.content?.trim()) return resp;
+      lastError = new Error(`${p.name} returned an empty reply`);
+    } catch (err) {
+      lastError = err;
+    }
+    console.warn(`[AI] ${p.name} failed:`, lastError.message);
+  }
+  throw lastError;
 }
 
 // Dedicated Vision Client
@@ -794,14 +816,6 @@ app.post('/api/ai/chat', async (req, res) => {
       if (res.headersSent) break;
       try {
         console.log(`[Chat] Streaming with ${p.name} (model: ${p.model})...`);
-        const stream = await p.client.chat.completions.create({
-          model: p.model,
-          messages,
-          temperature: 0.5,
-          max_tokens: 512,
-          stream: true,
-        });
-
         // If client requests JSON or non-streaming (e.g. mobile Retrofit)
         if (req.headers.accept?.includes('application/json') || req.body.stream === false) {
           const completion = await p.client.chat.completions.create({
@@ -815,6 +829,14 @@ app.post('/api/ai/chat', async (req, res) => {
           safeInsert('messages', { role: 'assistant', content: text, type: 'chat', username: username || "unknown" }).catch(() => {});
           return res.json({ response: text, model: p.model, source: p.name });
         }
+
+        const stream = await p.client.chat.completions.create({
+          model: p.model,
+          messages,
+          temperature: 0.5,
+          max_tokens: 512,
+          stream: true,
+        });
 
         if (!res.headersSent) {
           res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -924,10 +946,10 @@ Only return VISION if the user clearly wants to see/scan something PHYSICALLY in
 Reply with ONLY the intent name, nothing else.`;
 
     try {
-      const p = providers[0];
+      // Limited to 3 seconds, so the faster hosted models go before Antigravity.
+      const fastest = [...providers].sort((a, b) => (a.name === 'Antigravity') - (b.name === 'Antigravity'));
       const result = await Promise.race([
-        p.client.chat.completions.create({
-          model: p.model,
+        completeWithFallback(fastest, {
           messages: [
             { role: 'system', content: classifyPrompt },
             { role: 'user', content: message }
@@ -1006,7 +1028,7 @@ ${!isBrowser && distHuman ? `Nearest sensor reading: ${distHuman}.` : ''}`.trim(
       let qrCodeText = null;
 
       try {
-          console.log('[Vision] Sending image to Groq vision model...');
+          console.log('[Vision] Sending image to the vision model...');
           
           // PRE-PROCESSING: If user mentions "QR", try to decode it locally first!
           if (userPrompt && userPrompt.toLowerCase().includes('qr')) {
@@ -1043,17 +1065,7 @@ ${!isBrowser && distHuman ? `Nearest sensor reading: ${distHuman}.` : ''}`.trim(
           const userGroqKey = providedKeys.find(k => k.trim().startsWith('gsk_'))?.trim();
           const finalGroqKey = userGroqKey || groqKey;
 
-          if (!finalGroqKey) {
-            return res.status(401).json({ error: 'Unauthorized', description: 'Groq API Key is missing. Please add it in Settings.' });
-          }
-
-          const groqVisionClient = new OpenAI({
-            baseURL: 'https://api.groq.com/openai/v1',
-            apiKey: finalGroqKey
-          });
-
-          const primaryVisionResp = await groqVisionClient.chat.completions.create({
-            model: 'qwen/qwen3.8-27b',
+          const visionRequest = {
             messages: [
               {
                 role: 'user',
@@ -1066,7 +1078,31 @@ ${!isBrowser && distHuman ? `Nearest sensor reading: ${distHuman}.` : ''}`.trim(
             temperature: 0.2,
             max_tokens: 80,
             stream: false,
-          });
+          };
+
+          let primaryVisionResp = null;
+          let visionModel = 'qwen-3.8-27b-vision';
+          const antigravity = antigravityProvider();
+          if (antigravity) {
+            try {
+              // Under the ESP32 route's 25s limit, with room left for Groq.
+              primaryVisionResp = await antigravity.client.chat.completions.create(visionRequest, { timeout: 12000 });
+              visionModel = `antigravity/${antigravity.model}`;
+            } catch (err) {
+              console.warn('[Vision] Antigravity failed, trying Groq:', err.message);
+            }
+          }
+
+          if (!primaryVisionResp) {
+            if (!finalGroqKey) {
+              return res.status(401).json({ error: 'Unauthorized', description: 'Groq API Key is missing. Please add it in Settings.' });
+            }
+            const groqVisionClient = new OpenAI({
+              baseURL: 'https://api.groq.com/openai/v1',
+              apiKey: finalGroqKey
+            });
+            primaryVisionResp = await groqVisionClient.chat.completions.create({ model: 'qwen/qwen3.8-27b', ...visionRequest });
+          }
 
         const description = primaryVisionResp.choices?.[0]?.message?.content?.trim();
         console.log('[Vision] Model response received:', description?.slice(0, 80));
@@ -1090,10 +1126,10 @@ ${!isBrowser && distHuman ? `Nearest sensor reading: ${distHuman}.` : ''}`.trim(
             }
           }
 
-          return res.json({ description, model: 'qwen-3.8-27b-vision', image: base64, qrUrl });
+          return res.json({ description, model: visionModel, image: base64, qrUrl });
         }
       } catch (visionErr) {
-        console.error('[Vision] Groq Vision Model failed:', visionErr.status, visionErr.message);
+        console.error('[Vision] Vision model failed:', visionErr.status, visionErr.message);
         return res.status(500).json({ error: 'Vision analysis failed', description: `I could not process the image. Error: ${visionErr.message}` });
       }
     }
@@ -1392,13 +1428,14 @@ app.post('/api/pi/audio-input', emitHardwareStart, express.raw({ type: 'applicat
       
       const httpSensorCtx = buildSensorContext();
       const httpProviders = getActiveProviders();
-      const httpChatClient = httpProviders.length > 0 ? httpProviders[0].client : new OpenAI({
-        baseURL: 'https://api.groq.com/openai/v1',
-        apiKey: process.env.GROQ_API_KEY || HARDCODED_KEY,
-      });
-      const httpChatModel = httpProviders.length > 0 ? httpProviders[0].model : 'openai/gpt-oss-20b';
-      const chatPromise = httpChatClient.chat.completions.create({
-        model: httpChatModel,
+      if (httpProviders.length === 0) {
+        httpProviders.push({
+          name: 'Groq',
+          client: new OpenAI({ baseURL: 'https://api.groq.com/openai/v1', apiKey: process.env.GROQ_API_KEY || HARDCODED_KEY }),
+          model: 'openai/gpt-oss-20b',
+        });
+      }
+      const chatPromise = completeWithFallback(httpProviders, {
         messages: [
           { role: 'system', content: VISION_PERSONA + `\n\nThe current time is ${timeStr}, ${dateStr}. Respond concisely (under 30 words). The user might call you 'Jenny' or other names — just respond helpfully. Current sensor readings:\n` + httpSensorCtx },
           { role: 'user', content: transcript }
@@ -2034,11 +2071,13 @@ function setupWebSocket(server) {
 
             try {
               const wsProviders = getActiveProviders();
-              const wsChatClient = wsProviders.length > 0 ? wsProviders[0].client : new OpenAI({
-                baseURL: 'https://api.groq.com/openai/v1',
-                apiKey: process.env.GROQ_API_KEY || HARDCODED_KEY,
-              });
-              const wsChatModel = wsProviders.length > 0 ? wsProviders[0].model : 'openai/gpt-oss-20b';
+              if (wsProviders.length === 0) {
+                wsProviders.push({
+                  name: 'Groq',
+                  client: new OpenAI({ baseURL: 'https://api.groq.com/openai/v1', apiKey: process.env.GROQ_API_KEY || HARDCODED_KEY }),
+                  model: 'openai/gpt-oss-20b',
+                });
+              }
 
               const spatialContext = buildSensorContext();
               const modeNote = lastSensorMode === 'ALERT' ? '\n⚠️ SENSOR MODE: HIGH ALERT.' : '';
@@ -2047,8 +2086,7 @@ function setupWebSocket(server) {
               
               const systemPrompt = VISION_PERSONA + `\n\nThe current time is ${timeStr}. VOICE interaction — under 30 words.\n` + spatialContext + modeNote;
 
-              const chatCompletion = await wsChatClient.chat.completions.create({
-                model: wsChatModel,
+              const chatCompletion = await completeWithFallback(wsProviders, {
                 messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: transcript }],
                 temperature: 0.7,
                 max_tokens: 50,
@@ -2156,4 +2194,5 @@ if (process.env.VERCEL) {
     console.log('WebSocket Server ready at wws://[host]/api/pi/ws');
   });
   setupWebSocket(server);
+  startAntigravity();
 }
