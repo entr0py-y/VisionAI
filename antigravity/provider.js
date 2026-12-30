@@ -23,8 +23,10 @@ function toPrompt(messages) {
 }
 
 function createProvider(connection) {
-  const create = async ({ messages, stream }, { timeout } = {}) => {
-    const content = await connection.ask(toPrompt(messages), timeout ? { timeoutMs: timeout } : undefined);
+  // onText (not part of the OpenAI shape) gets each piece as Antigravity writes it. The pieces are
+  // unconfirmed: the reply is only known to be an answer, not an error, once it resolves.
+  const create = async ({ messages, stream, onText }, { timeout } = {}) => {
+    const content = await connection.ask(toPrompt(messages), { ...(timeout ? { timeoutMs: timeout } : {}), onText });
     if (!stream) return { choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] };
     // One chunk: a reply is only known to be an answer, not an error, once it is complete.
     return (async function* () { yield { choices: [{ delta: { content } }] }; })();

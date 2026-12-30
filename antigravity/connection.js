@@ -224,6 +224,7 @@ class AntigravityConnection {
         turn?.reject(new AntigravityError('Antigravity tried to use a tool.', { code: 'TOOL_USE' }));
       } else if (turn && update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         turn.text += update.content.text;
+        try { turn.onText?.(update.content.text); } catch {}
       }
       return;
     }
@@ -257,7 +258,7 @@ class AntigravityConnection {
   }
 
   /** Sends one self-contained prompt in a throwaway session and returns the confirmed reply. */
-  async ask(prompt, { timeoutMs = this.options.turnTimeoutMs } = {}) {
+  async ask(prompt, { timeoutMs = this.options.turnTimeoutMs, onText } = {}) {
     if (this.active >= this.options.maxTurns) throw new AntigravityError('Antigravity is busy.', { code: 'BUSY' });
     this.active++;
     let sessionId, timer;
@@ -266,7 +267,7 @@ class AntigravityConnection {
       this.spare = null;
       const work = (async () => {
         sessionId = (await spare) || (await this.openSession());
-        const turn = { text: '' };
+        const turn = { text: '', onText };
         const failed = new Promise((_, reject) => { turn.reject = reject; });
         this.turns.set(sessionId, turn);
         const result = await Promise.race([this.request('session/prompt', { sessionId, prompt }, timeoutMs), failed]);

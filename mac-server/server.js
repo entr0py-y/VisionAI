@@ -22,7 +22,10 @@ spoken sentences: no lists, no markdown, no "the image shows".
 - If people are named in the request, refer to them by name.
 - Only say the way is clear if you can plainly see open ground ahead. If you cannot tell, say so.`;
 
-/** `ask` resolves to the reply text; `status` says whether it can be used right now. */
+/**
+ * `ask` resolves to the reply text; with `onText` it also passes each new piece as it is written.
+ * `status` says whether the engine can be used right now.
+ */
 function defaultEngines(env = process.env) {
   const bridge = (env.HIVE_BASE_URL || 'http://127.0.0.1:8787/v1').replace(/\/$/, '');
   const claude = env.HIVE_API_KEY && new OpenAI({ baseURL: bridge, apiKey: env.HIVE_API_KEY, maxRetries: 0 });
@@ -41,10 +44,19 @@ function defaultEngines(env = process.env) {
           return { ready: false, detail: 'The Claude bridge is not running.' };
         }
       },
-      async ask(messages, timeout) {
+      async ask(messages, timeout, onText) {
         if (!claude) throw Object.assign(new Error('The Claude bridge has no key.'), { status: 503 });
-        const reply = await claude.chat.completions.create({ model: 'claude', messages }, { timeout });
-        return reply.choices?.[0]?.message?.content;
+        if (!onText) {
+          const reply = await claude.chat.completions.create({ model: 'claude', messages }, { timeout });
+          return reply.choices?.[0]?.message?.content;
+        }
+        const stream = await claude.chat.completions.create({ model: 'claude', messages, stream: true }, { timeout });
+        let text = '';
+        for await (const chunk of stream) {
+          const piece = chunk.choices?.[0]?.delta?.content;
+          if (piece) { text += piece; onText(piece); }
+        }
+        return text;
       },
     },
     antigravity: {
@@ -54,13 +66,35 @@ function defaultEngines(env = process.env) {
         if (state === 'ready') return { ready: true };
         return { ready: false, detail: error || (state === 'starting' ? 'Antigravity is still connecting.' : 'Antigravity is off.') };
       },
-      async ask(messages, timeout) {
+      async ask(messages, timeout, onText) {
         const provider = antigravityProvider();
         if (!provider) throw Object.assign(new Error((await this.status()).detail), { status: 503 });
-        const reply = await provider.client.chat.completions.create({ messages }, { timeout });
+        const reply = await provider.client.chat.completions.create({ messages, onText }, { timeout });
         return reply.choices?.[0]?.message?.content;
       },
     },
+  };
+}
+
+// Antigravity writes Google's errors as if they were the answer; never pass those on to be spoken.
+const LOOKS_LIKE_ERROR = /⚠|Verification Required|VALIDATION_REQUIRED|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED|SUBSCRIPTION_REQUIRED|\(code \d{3}\)|Error \d{3},/;
+
+/**
+ * Hands on streamed text only once it is safe to speak: nothing until the first 60 characters or
+ * first sentence have been checked for an error notice, and nothing at all once one shows up.
+ */
+function guardedStream(send) {
+  let held = '';
+  let open = false;
+  let blocked = false;
+  return (piece) => {
+    if (blocked) return;
+    if (open) return send(piece);
+    held += piece;
+    if (held.length < 60 && !/[.!?]\s/.test(held)) return;
+    if (LOOKS_LIKE_ERROR.test(held)) { blocked = true; return; }
+    open = true;
+    send(held);
   };
 }
 
@@ -101,16 +135,44 @@ function createApp({ key, engines = defaultEngines() }) {
     }
   };
 
-  app.post('/api/ai/chat', (req, res) => {
-    const { message, history } = req.body || {};
-    if (!message) return res.status(400).json({ error: 'Message is required' });
+  const chatMessages = (body) => {
+    const { message, history } = body || {};
+    if (!message) return null;
     const past = (Array.isArray(history) ? history : [])
       .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content || m.text || '' }))
       .filter((m) => m.content);
     // The app's history already ends with the message being sent.
     if (past.at(-1)?.role === 'user' && past.at(-1).content === message) past.pop();
-    const messages = [{ role: 'system', content: PERSONA }, ...past.slice(-6), { role: 'user', content: message }];
+    return [{ role: 'system', content: PERSONA }, ...past.slice(-6), { role: 'user', content: message }];
+  };
+
+  app.post('/api/ai/chat', (req, res) => {
+    const messages = chatMessages(req.body);
+    if (!messages) return res.status(400).json({ error: 'Message is required' });
     return answer(req, res, messages, 20000, (response, engine) => ({ response, source: engine.name }));
+  });
+
+  // The same answer, one line of JSON per piece as it is written, so the phone can start speaking
+  // the first sentence early: {"delta":"..."} lines, then {"done":true,"text":"..."} or {"error":"..."}.
+  app.post('/api/ai/chat/stream', async (req, res) => {
+    const messages = chatMessages(req.body);
+    if (!messages) return res.status(400).json({ error: 'Message is required' });
+    const id = req.get('x-ai-pipeline');
+    const engine = Object.hasOwn(engines, id) ? engines[id] : null;
+    if (!engine) return res.status(400).json({ error: 'Unknown engine' });
+    res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-cache' });
+    const line = (obj) => res.write(`${JSON.stringify(obj)}\n`);
+    const started = Date.now();
+    try {
+      const text = (await engine.ask(messages, 20000, guardedStream((delta) => line({ delta }))))?.trim();
+      if (!text) throw new Error(`${engine.name} gave an empty reply.`);
+      console.log(`[${engine.name}] ${req.path} ${Date.now() - started}ms`);
+      line({ done: true, text });
+    } catch (error) {
+      console.warn(`[${engine.name}] ${req.path} failed: ${error.message}`);
+      line({ error: error.message });
+    }
+    res.end();
   });
 
   app.post('/api/vision', (req, res) => {

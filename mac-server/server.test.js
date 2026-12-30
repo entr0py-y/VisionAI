@@ -65,3 +65,43 @@ test('failures are errors, so the app can fall back', async () => {
   assert.equal((await post('/api/vision', { image: 'QUJD' }, 'empty')).status, 502);
   assert.equal((await post('/api/ai/chat', { message: 'hi' }, 'toString')).status, 400);
 });
+
+const streamLines = async (res) => (await res.text()).trim().split('\n').map((l) => JSON.parse(l));
+
+test('chat stream passes pieces on as they arrive, then the whole answer', async () => {
+  const streaming = {
+    talker: {
+      name: 'Talker', status: async () => ({ ready: true }),
+      ask: async (messages, timeout, onText) => {
+        for (const piece of ['There is a door ', 'right ahead of you. ', 'It is open.']) onText(piece);
+        return 'There is a door right ahead of you. It is open.';
+      },
+    },
+    liar: {
+      name: 'Liar', status: async () => ({ ready: true }),
+      ask: async (messages, timeout, onText) => {
+        onText('⚠ Verification Required. Open this link to continue. ');
+        throw new Error('Google wants this account verified.');
+      },
+    },
+  };
+  const app = createApp({ key: 'k2', engines: streaming }).listen(0, '127.0.0.1');
+  await new Promise((r) => app.once('listening', r));
+  const url = `http://127.0.0.1:${app.address().port}/api/ai/chat/stream`;
+  const call = (pipeline) => fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-access-key': 'k2', 'x-ai-pipeline': pipeline },
+    body: JSON.stringify({ message: 'What is ahead?' }),
+  });
+  try {
+    const good = await streamLines(await call('talker'));
+    assert.equal(good.filter((l) => l.delta).map((l) => l.delta).join(''), 'There is a door right ahead of you. It is open.');
+    assert.deepEqual(good.at(-1), { done: true, text: 'There is a door right ahead of you. It is open.' });
+
+    const bad = await streamLines(await call('liar'));
+    assert.equal(bad.some((l) => l.delta), false, 'an error notice must never be streamed');
+    assert.equal(bad.at(-1).error, 'Google wants this account verified.');
+  } finally {
+    app.close();
+  }
+});
