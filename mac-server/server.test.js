@@ -141,6 +141,8 @@ test('keeps a running dollar total of Claude answers only, and saves it', async 
 
 test('live frames: stays quiet when nothing changed, and never says the way is clear', () => {
   assert.deepEqual(liveWarning('SAME'), { say: '', urgent: false });
+  assert.deepEqual(liveWarning('Road, about 30 metres'), { say: '', urgent: false });
+  assert.deepEqual(liveWarning('Chair, about 1.5 metres'), { say: 'Chair, about 1.5 metres', urgent: false });
   assert.deepEqual(liveWarning('!Chair directly ahead.'), { say: 'Chair directly ahead.', urgent: true });
   assert.deepEqual(liveWarning('Road curves right; no obstacles visible.'), { say: 'Road curves right;', urgent: false });
   assert.deepEqual(liveWarning('!The way is clear.'), { say: '', urgent: false });
