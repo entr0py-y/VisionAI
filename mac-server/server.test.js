@@ -105,3 +105,36 @@ test('chat stream passes pieces on as they arrive, then the whole answer', async
     app.close();
   }
 });
+
+test('keeps a running dollar total of Claude answers only, and saves it', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { createUsageLog } = require('./usage');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-')), 'usage.json');
+  const costly = (name) => ({
+    name, status: async () => ({ ready: true }),
+    ask: async (messages, timeout, onText, onUsage) => {
+      onText?.('Yes, go ahead. ');
+      onUsage?.({ cost_usd: 0.002, prompt_tokens: 100, completion_tokens: 10 });
+      return 'Yes, go ahead.';
+    },
+  });
+  const app = createApp({ key: 'k3', engines: { claude: costly('Claude'), antigravity: costly('Antigravity') }, usage: createUsageLog(file) }).listen(0, '127.0.0.1');
+  await new Promise((r) => app.once('listening', r));
+  const url = `http://127.0.0.1:${app.address().port}`;
+  const headers = (id) => ({ 'content-type': 'application/json', 'x-access-key': 'k3', 'x-ai-pipeline': id });
+  const ask = async (route, id) => (await fetch(url + route, { method: 'POST', headers: headers(id), body: JSON.stringify({ message: 'hi' }) })).text();
+  try {
+    await ask('/api/ai/chat', 'claude');
+    await ask('/api/ai/chat/stream', 'claude');
+    await ask('/api/ai/chat', 'antigravity');
+    const seenNow = await (await fetch(`${url}/api/app/usage`, { headers: headers('claude') })).json();
+    assert.deepEqual(seenNow.total, { usd: 0.004, answers: 2, inputTokens: 200, outputTokens: 20 });
+    assert.deepEqual(seenNow.today, seenNow.total);
+    assert.equal((await fetch(`${url}/api/app/usage`)).status, 401);
+    assert.deepEqual(createUsageLog(file).summary().total, seenNow.total, 'totals survive a restart');
+  } finally {
+    app.close();
+  }
+});

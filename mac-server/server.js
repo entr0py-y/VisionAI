@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const express = require('express');
 const OpenAI = require('openai');
 const { antigravityProvider, antigravityStatus } = require('../antigravity/provider');
+const { createUsageLog } = require('./usage');
 
 const PERSONA = `You are Vision, a warm, calm assistant in a wearable device for a visually impaired person.
 If asked what you are or who made you, say you are Vision AID's assistant. Never name the AI model or company behind you.
@@ -44,17 +45,20 @@ function defaultEngines(env = process.env) {
           return { ready: false, detail: 'The Claude bridge is not running.' };
         }
       },
-      async ask(messages, timeout, onText) {
+      async ask(messages, timeout, onText, onUsage) {
         if (!claude) throw Object.assign(new Error('The Claude bridge has no key.'), { status: 503 });
         if (!onText) {
           const reply = await claude.chat.completions.create({ model: 'claude', messages }, { timeout });
+          onUsage?.(reply.usage);
           return reply.choices?.[0]?.message?.content;
         }
-        const stream = await claude.chat.completions.create({ model: 'claude', messages, stream: true }, { timeout });
+        const stream = await claude.chat.completions.create(
+          { model: 'claude', messages, stream: true, stream_options: { include_usage: true } }, { timeout });
         let text = '';
         for await (const chunk of stream) {
           const piece = chunk.choices?.[0]?.delta?.content;
           if (piece) { text += piece; onText(piece); }
+          if (chunk.usage) onUsage?.(chunk.usage);
         }
         return text;
       },
@@ -100,7 +104,7 @@ function guardedStream(send) {
 
 const digest = (text) => crypto.createHash('sha256').update(String(text)).digest();
 
-function createApp({ key, engines = defaultEngines() }) {
+function createApp({ key, engines = defaultEngines(), usage = createUsageLog() }) {
   if (!key) throw new Error('An access key is required.');
   const app = express();
   const expected = digest(key);
@@ -118,6 +122,11 @@ function createApp({ key, engines = defaultEngines() }) {
     res.json({ engines: Object.fromEntries(entries) });
   });
 
+  // Only Claude reports what an answer cost.
+  const count = (id) => (id === 'claude' ? (u) => usage.add(u) : undefined);
+
+  app.get('/api/app/usage', (req, res) => res.json(usage.summary()));
+
   // Failures are reported as failures, so the app can fall back to its cloud engine.
   const answer = async (req, res, messages, timeout, body) => {
     const id = req.get('x-ai-pipeline');
@@ -125,7 +134,7 @@ function createApp({ key, engines = defaultEngines() }) {
     if (!engine) return res.status(400).json({ error: 'Unknown engine' });
     const started = Date.now();
     try {
-      const text = (await engine.ask(messages, timeout))?.trim();
+      const text = (await engine.ask(messages, timeout, undefined, count(id)))?.trim();
       if (!text) throw new Error(`${engine.name} gave an empty reply.`);
       console.log(`[${engine.name}] ${req.path} ${Date.now() - started}ms`);
       res.json(body(text, engine));
@@ -164,7 +173,7 @@ function createApp({ key, engines = defaultEngines() }) {
     const line = (obj) => res.write(`${JSON.stringify(obj)}\n`);
     const started = Date.now();
     try {
-      const text = (await engine.ask(messages, 20000, guardedStream((delta) => line({ delta }))))?.trim();
+      const text = (await engine.ask(messages, 20000, guardedStream((delta) => line({ delta })), count(id)))?.trim();
       if (!text) throw new Error(`${engine.name} gave an empty reply.`);
       console.log(`[${engine.name}] ${req.path} ${Date.now() - started}ms`);
       line({ done: true, text });

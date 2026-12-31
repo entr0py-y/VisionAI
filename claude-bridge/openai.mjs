@@ -66,10 +66,11 @@ function finalText(r, req) {
   return req.json ? r.result.trim().replace(/^```(?:json)?\s*|\s*```$/g, '') : r.result;
 }
 
-function usage(u = {}) {
+// cost_usd is an extra field: what Claude Code says this answer cost at API prices.
+function usage(u = {}, cost) {
   const prompt = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
   const completion = u.output_tokens ?? 0;
-  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion };
+  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion, ...(cost !== undefined && { cost_usd: cost }) };
 }
 
 /** Runs the request and writes the response. `run(onDelta)` resolves to Claude's result message. */
@@ -79,7 +80,7 @@ export async function answerChat(req, res, run) {
     const r = await run();
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({
-      ...base, object: 'chat.completion', usage: usage(r.usage),
+      ...base, object: 'chat.completion', usage: usage(r.usage, r.total_cost_usd),
       choices: [{ index: 0, message: { role: 'assistant', content: finalText(r, req) }, logprobs: null, finish_reason: r.stop_reason === 'max_tokens' ? 'length' : 'stop' }],
     }));
     return r;
@@ -97,7 +98,7 @@ export async function answerChat(req, res, run) {
   const r = await run(req.json ? undefined : text => { sent = true; chunk({ content: text }); });
   if (!sent) chunk({ content: finalText(r, req) });
   chunk({}, r.stop_reason === 'max_tokens' ? 'length' : 'stop');
-  if (req.includeUsage) event({ choices: [], usage: usage(r.usage) });
+  if (req.includeUsage) event({ choices: [], usage: usage(r.usage, r.total_cost_usd) });
   res.end('data: [DONE]\n\n');
   return r;
 }

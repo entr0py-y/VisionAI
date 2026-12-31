@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { createApp } = require('./server');
+const { createUsageLog } = require('./usage');
 const { startAntigravity } = require('../antigravity/provider');
 
 const PORT = Number(process.env.APP_PORT || 8790);
@@ -39,7 +40,7 @@ async function main() {
   startAntigravity();
 
   const key = process.env.APP_ACCESS_KEY || readOrCreate(path.join(__dirname, '.key'), 5);
-  createApp({ key }).listen(PORT, '0.0.0.0', () => {
+  createApp({ key, usage: createUsageLog(path.join(__dirname, 'usage.json')) }).listen(PORT, '0.0.0.0', () => {
     console.log('\nVision AID Mac server is running. In the app: Settings > AI engine > Claude:');
     for (const address of lanAddresses()) console.log(`  Laptop address: ${address}:${PORT}`);
     console.log(`  Access key:  ${key}\n`);
