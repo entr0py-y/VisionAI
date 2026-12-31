@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { createApp } = require('./server');
+const { createApp, liveWarning } = require('./server');
 
 const seen = [];
 const engine = (name, reply) => ({
@@ -134,6 +134,35 @@ test('keeps a running dollar total of Claude answers only, and saves it', async 
     assert.deepEqual(seenNow.today, seenNow.total);
     assert.equal((await fetch(`${url}/api/app/usage`)).status, 401);
     assert.deepEqual(createUsageLog(file).summary().total, seenNow.total, 'totals survive a restart');
+  } finally {
+    app.close();
+  }
+});
+
+test('live frames: stays quiet when nothing changed, and never says the way is clear', () => {
+  assert.deepEqual(liveWarning('SAME'), { say: '', urgent: false });
+  assert.deepEqual(liveWarning('!Chair directly ahead.'), { say: 'Chair directly ahead.', urgent: true });
+  assert.deepEqual(liveWarning('Road curves right; no obstacles visible.'), { say: 'Road curves right;', urgent: false });
+  assert.deepEqual(liveWarning('!The way is clear.'), { say: '', urgent: false });
+  assert.deepEqual(liveWarning('Person ahead. Safe to walk.'), { say: 'Person ahead.', urgent: false });
+});
+
+test('live frames go to Claude with the last warning, and a failure is an error', async () => {
+  seen.length = 0;
+  const res = await post('/api/live', { image: 'QUJD', previous: 'Chair ahead.' }, 'antigravity');
+  assert.deepEqual(await res.json(), { say: 'A door ahead.', urgent: false });
+  assert.match(seen[0][1].content[0].text, /Chair ahead/);
+  assert.equal((await post('/api/live', {}, 'claude')).status, 400);
+  assert.equal((await post('/api/live', { image: 'QUJD' }, 'claude', 'nope')).status, 401);
+
+  const down = { claude: engine('Claude', () => { throw Object.assign(new Error('down'), { status: 503 }); }) };
+  const app = createApp({ key: 'k4', engines: down }).listen(0, '127.0.0.1');
+  await new Promise((r) => app.once('listening', r));
+  try {
+    const failed = await fetch(`http://127.0.0.1:${app.address().port}/api/live`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-access-key': 'k4' }, body: JSON.stringify({ image: 'QUJD' }),
+    });
+    assert.equal(failed.status, 503);
   } finally {
     app.close();
   }

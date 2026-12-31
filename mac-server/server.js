@@ -23,6 +23,26 @@ spoken sentences: no lists, no markdown, no "the image shows".
 - If people are named in the request, refer to them by name.
 - Only say the way is clear if you can plainly see open ground ahead. If you cannot tell, say so.`;
 
+const LIVE_RULES = `You are the eyes of a blind person who is walking. You get one frame from their phone camera.
+In at most 14 words, name what matters most for moving: the nearest obstacle or hazard (such as stairs, a kerb, a hole, a wall, a door, glass, a vehicle, a person, an animal, furniture) and where it is: left, ahead or right.
+Only report what you can see. Never tell them where to walk. Never say that anything is clear, safe or free of obstacles.
+Start with "!" only if something is within a step or two directly ahead.
+If there is nothing worth warning about, or nothing important changed since your last warning, reply exactly SAME.
+If the picture is too dark, covered or blurred to judge, reply: I can't see clearly.
+Plain words, no preamble, no markdown. Never name the AI model or company behind you.`;
+
+// The camera can miss things, so a claim that the way is open is never passed on, whatever the model says.
+const ALL_CLEAR = /\b(all clear|is clear|looks clear|clear (ahead|path|way)|(path|way|road) clear|safe|no (visible )?(obstacles?|hazards?))\b/i;
+
+/** Turns a reply to a live frame into what the phone should say: nothing, a warning, or an urgent one. */
+function liveWarning(reply) {
+  const urgent = reply.startsWith('!');
+  const text = reply.replace(/^[!\s]+/, '').trim();
+  if (/^same\W*$/i.test(text)) return { say: '', urgent: false };
+  const say = (text.match(/[^.;!?]+[.;!?]*/g) || []).filter((part) => !ALL_CLEAR.test(part)).join('').trim();
+  return { say, urgent: urgent && !!say };
+}
+
 /**
  * `ask` resolves to the reply text; with `onText` it also passes each new piece as it is written.
  * `status` says whether the engine can be used right now.
@@ -196,8 +216,30 @@ function createApp({ key, engines = defaultEngines(), usage = createUsageLog() }
     return answer(req, res, messages, 15000, (description, engine) => ({ description, model: engine.name, image: url }));
   });
 
+  // One camera frame from the Live screen. Always Claude, whichever engine answers chat.
+  app.post('/api/live', async (req, res) => {
+    const { image, previous } = req.body || {};
+    if (!image) return res.status(400).json({ error: 'Image is required' });
+    const url = image.startsWith('data:') ? image : `data:image/jpeg;base64,${image}`;
+    const before = typeof previous === 'string' && previous ? `Your last warning: "${previous.slice(0, 200)}"` : 'No warning yet.';
+    const messages = [
+      { role: 'system', content: LIVE_RULES },
+      { role: 'user', content: [{ type: 'text', text: before }, { type: 'image_url', image_url: { url } }] },
+    ];
+    const started = Date.now();
+    try {
+      const reply = (await engines.claude.ask(messages, 6000, undefined, count('claude')))?.trim();
+      if (!reply) throw new Error('The live reply was empty.');
+      console.log(`[live] ${Date.now() - started}ms`);
+      res.json(liveWarning(reply));
+    } catch (error) {
+      console.warn(`[live] failed: ${error.message}`);
+      res.status(error.status === 503 ? 503 : 502).json({ error: error.message });
+    }
+  });
+
   app.use((req, res) => res.status(404).json({ error: 'Not found' }));
   return app;
 }
 
-module.exports = { createApp, defaultEngines };
+module.exports = { createApp, defaultEngines, liveWarning };
